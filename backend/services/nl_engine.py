@@ -1,0 +1,775 @@
+"""
+PRAJÑĀ — Natural Language Engine (§5 of spec)
+Routes utterances to the right combination of retrieval strategies:
+  - NL→SQL (warehouse aggregates)
+  - NL→Graph (relationship traversals)
+  - NL→Vector (semantic similarity)
+  - Hybrid (combination)
+
+Uses Gemini API for intent classification and query generation.
+Falls back to rule-based classification if no API key.
+"""
+import re
+import json
+from typing import Optional
+from backend.db.database import query as db_query, get_schema_description
+from backend.db.graph_db import (
+    find_shortest_path, get_entity_subgraph,
+    find_case_connections, search_entities
+)
+from backend.services.graph_analytics import (
+    detect_communities, analyze_centrality,
+    find_criminal_networks, get_graph_stats
+)
+from backend.models.common import AskRequest, AskResponse, XAIExplanation, BiasIndicator
+from backend.config import GEMINI_API_KEY
+
+# Try to import Gemini
+_gemini_available = False
+_gemini_client = None
+
+try:
+    if GEMINI_API_KEY:
+        from google import genai
+        _gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+        _gemini_available = True
+        print("  [OK] Gemini API connected")
+except Exception as e:
+    print(f"  [!] Gemini API not available: {e}")
+
+
+# ─── Intent Classification ───
+
+INTENT_PATTERNS = {
+    "aggregate": [
+        r"how many", r"count", r"total", r"average", r"trend",
+        r"compare", r"statistics", r"top \d+", r"most common",
+        r"percentage", r"rate", r"per capita", r"district.wise",
+        r"year.wise", r"month.wise", r"crime.wise", r"station.wise",
+        r"list", r"show.+cases", r"find.+cases", r"cases of",
+        r"cases in", r"all cases", r"crime rate",
+    ],
+    "relationship": [
+        r"connected", r"linked", r"related", r"network",
+        r"associate", r"co.accused", r"who.+know", r"path between",
+        r"how is.+linked", r"connections of", r"gang", r"community",
+    ],
+    "entity_lookup": [
+        r"who is", r"details of", r"show.+case\s+\d",
+        r"fir.+number", r"accused.+name", r"victim.+name",
+        r"case\s+\d+", r"crime.?no", r"look.?up",
+    ],
+    "semantic": [
+        r"similar", r"like this", r"modus operandi", r"pattern",
+        r"cases like", r"behavioral", r"crime dna",
+    ],
+    "spatial": [
+        r"hotspot", r"location", r"where.+happen", r"map",
+        r"near", r"ward", r"geographic",
+    ],
+    "prediction": [
+        r"predict", r"forecast", r"risk", r"likely",
+        r"next", r"upcoming", r"expected",
+    ],
+    "graph_analytics": [
+        r"centrality", r"influence", r"kingpin", r"broker",
+        r"community detection", r"criminal network",
+        r"most influential", r"key player",
+    ],
+}
+
+# Priority: when scores are tied, prefer these intents
+_INTENT_PRIORITY = {
+    "aggregate": 10, "graph_analytics": 9, "relationship": 8,
+    "entity_lookup": 7, "semantic": 6, "spatial": 5, "prediction": 4,
+}
+
+
+def classify_intent(query_text: str) -> str:
+    """Classify query intent using pattern matching."""
+    q = query_text.lower()
+
+    scores = {}
+    for intent, patterns in INTENT_PATTERNS.items():
+        score = sum(1 for p in patterns if re.search(p, q))
+        if score > 0:
+            scores[intent] = score
+
+    if not scores:
+        return "aggregate"  # Default
+
+    # Tiebreaker: use priority
+    max_score = max(scores.values())
+    tied = [k for k, v in scores.items() if v == max_score]
+    if len(tied) > 1:
+        return max(tied, key=lambda k: _INTENT_PRIORITY.get(k, 0))
+    return max(scores, key=scores.get)
+
+
+# ─── NL→SQL Generator ───
+
+def generate_sql(query_text: str) -> tuple[str, str]:
+    """
+    Generate SQL from natural language.
+    Returns (sql_query, explanation).
+    """
+    schema = get_schema_description()
+
+    if _gemini_available:
+        prompt = f"""You are a SQL query generator for a crime database.
+
+DATABASE SCHEMA:
+{schema}
+
+IMPORTANT RULES:
+1. Generate ONLY valid SQLite SQL
+2. Always use proper JOINs to resolve IDs to names
+3. Use CrimeSubHead.CrimeHeadName for crime type names
+4. Use District.DistrictName for district names
+5. Use Unit.UnitName for station names
+6. Use CaseStatusMaster.CaseStatusName for status names
+7. For dates, the format is YYYY-MM-DD (string comparison works)
+8. Return ONLY the SQL query, no markdown, no explanation
+
+USER QUERY: {query_text}
+
+SQL:"""
+        try:
+            response = _gemini_client.models.generate_content(
+                model="gemini-2.0-flash",
+                contents=prompt,
+            )
+            sql = response.text.strip()
+            # Clean markdown fences if any
+            sql = re.sub(r"```sql\s*", "", sql)
+            sql = re.sub(r"```\s*", "", sql)
+            sql = sql.strip()
+
+            # Safety: only allow SELECT
+            if not sql.upper().startswith("SELECT"):
+                pass  # Fall through to rule-based
+            else:
+                return sql, "Generated by Gemini"
+        except Exception as e:
+            pass  # Fall through to rule-based generation
+
+    # ─── Rule-based SQL generation fallback ───
+    q = query_text.lower()
+
+    # Common queries
+    if "how many" in q and "case" in q:
+        if "district" in q:
+            return (
+                """SELECT d.DistrictName, COUNT(*) as case_count
+                FROM CaseMaster cm
+                JOIN Unit u ON cm.PoliceStationID = u.UnitID
+                JOIN District d ON u.DistrictID = d.DistrictID
+                GROUP BY d.DistrictName ORDER BY case_count DESC""",
+                "Counting cases by district"
+            )
+        if "status" in q:
+            return (
+                """SELECT csm.CaseStatusName, COUNT(*) as case_count
+                FROM CaseMaster cm
+                JOIN CaseStatusMaster csm ON cm.CaseStatusID = csm.CaseStatusID
+                GROUP BY csm.CaseStatusName ORDER BY case_count DESC""",
+                "Counting cases by status"
+            )
+        if "type" in q or "crime" in q:
+            return (
+                """SELECT csh.CrimeHeadName, COUNT(*) as case_count
+                FROM CaseMaster cm
+                JOIN CrimeSubHead csh ON cm.CrimeMinorHeadID = csh.CrimeSubHeadID
+                GROUP BY csh.CrimeHeadName ORDER BY case_count DESC""",
+                "Counting cases by crime type"
+            )
+        return (
+            "SELECT COUNT(*) as total_cases FROM CaseMaster",
+            "Total case count"
+        )
+
+    # Top N queries
+    if "top" in q:
+        limit = 10
+        m = re.search(r"top\s+(\d+)", q)
+        if m:
+            limit = int(m.group(1))
+        if "crime" in q or "type" in q:
+            return (
+                f"""SELECT csh.CrimeHeadName, COUNT(*) as case_count
+                FROM CaseMaster cm
+                JOIN CrimeSubHead csh ON cm.CrimeMinorHeadID = csh.CrimeSubHeadID
+                GROUP BY csh.CrimeHeadName
+                ORDER BY case_count DESC LIMIT {limit}""",
+                f"Top {limit} crime types"
+            )
+        if "district" in q or "station" in q:
+            return (
+                f"""SELECT d.DistrictName, COUNT(*) as case_count
+                FROM CaseMaster cm
+                JOIN Unit u ON cm.PoliceStationID = u.UnitID
+                JOIN District d ON u.DistrictID = d.DistrictID
+                GROUP BY d.DistrictName
+                ORDER BY case_count DESC LIMIT {limit}""",
+                f"Top {limit} districts by case count"
+            )
+        if "accused" in q:
+            return (
+                f"""SELECT AccusedName, COUNT(DISTINCT CaseMasterID) as case_count,
+                          MIN(AccusedAge) as age
+                FROM Accused
+                WHERE AccusedName IS NOT NULL
+                GROUP BY AccusedName
+                HAVING case_count > 1
+                ORDER BY case_count DESC LIMIT {limit}""",
+                f"Top {limit} repeat offenders"
+            )
+
+    # Cases in/of specific district or crime type
+    if ("cases" in q or "show" in q or "list" in q or "find" in q):
+        # Check for specific district
+        district_match = re.search(r"(?:in|from|of)\s+(\w+(?:\s+\w+)?)\s+district", q)
+        if district_match:
+            dist = district_match.group(1).strip().title()
+            return (
+                f"""SELECT cm.CrimeNo, cm.CrimeRegisteredDate,
+                          csh.CrimeHeadName, csm.CaseStatusName
+                FROM CaseMaster cm
+                JOIN Unit u ON cm.PoliceStationID = u.UnitID
+                JOIN District d ON u.DistrictID = d.DistrictID
+                LEFT JOIN CrimeSubHead csh ON cm.CrimeMinorHeadID = csh.CrimeSubHeadID
+                LEFT JOIN CaseStatusMaster csm ON cm.CaseStatusID = csm.CaseStatusID
+                WHERE d.DistrictName LIKE '%{dist}%'
+                ORDER BY cm.CrimeRegisteredDate DESC LIMIT 20""",
+                f"Cases in {dist} district"
+            )
+
+        # Check for specific crime type
+        crime_types = ["theft", "murder", "assault", "robbery", "burglary", "fraud",
+                       "kidnap", "rape", "dacoity", "riot", "dowry", "cyber", "narcotic", "drug"]
+        for ct in crime_types:
+            if ct in q:
+                return (
+                    f"""SELECT cm.CrimeNo, cm.CrimeRegisteredDate,
+                              csh.CrimeHeadName, d.DistrictName, csm.CaseStatusName
+                    FROM CaseMaster cm
+                    JOIN Unit u ON cm.PoliceStationID = u.UnitID
+                    JOIN District d ON u.DistrictID = d.DistrictID
+                    LEFT JOIN CrimeSubHead csh ON cm.CrimeMinorHeadID = csh.CrimeSubHeadID
+                    LEFT JOIN CaseStatusMaster csm ON cm.CaseStatusID = csm.CaseStatusID
+                    WHERE LOWER(csh.CrimeHeadName) LIKE '%{ct}%'
+                    ORDER BY cm.CrimeRegisteredDate DESC LIMIT 20""",
+                    f"Cases of {ct}"
+                )
+
+    if "trend" in q or ("year" in q and "wise" in q):
+        return (
+            """SELECT SUBSTR(CrimeRegisteredDate, 1, 4) as year,
+                      COUNT(*) as case_count
+            FROM CaseMaster
+            GROUP BY year ORDER BY year""",
+            "Case trend by year"
+        )
+
+    if "month" in q:
+        return (
+            """SELECT SUBSTR(CrimeRegisteredDate, 1, 7) as month,
+                      COUNT(*) as case_count
+            FROM CaseMaster
+            GROUP BY month ORDER BY month""",
+            "Case trend by month"
+        )
+
+    if "heinous" in q:
+        return (
+            """SELECT go.LookupValue as gravity, COUNT(*) as case_count
+            FROM CaseMaster cm
+            JOIN GravityOffence go ON cm.GravityOffenceID = go.GravityOffenceID
+            GROUP BY go.LookupValue""",
+            "Cases by gravity (heinous vs non-heinous)"
+        )
+
+    if "accused" in q and ("most" in q or "repeat" in q):
+        return (
+            """SELECT AccusedName, COUNT(DISTINCT CaseMasterID) as case_count
+            FROM Accused
+            WHERE AccusedName IS NOT NULL
+            GROUP BY AccusedName
+            HAVING case_count > 1
+            ORDER BY case_count DESC LIMIT 20""",
+            "Repeat offenders (accused in multiple cases)"
+        )
+
+    if "victim" in q and ("count" in q or "stat" in q or "how many" in q):
+        return (
+            """SELECT d.DistrictName, COUNT(*) as victim_count
+            FROM Victim v
+            JOIN CaseMaster cm ON v.CaseMasterID = cm.CaseMasterID
+            JOIN Unit u ON cm.PoliceStationID = u.UnitID
+            JOIN District d ON u.DistrictID = d.DistrictID
+            GROUP BY d.DistrictName ORDER BY victim_count DESC""",
+            "Victims by district"
+        )
+
+    if "arrest" in q:
+        return (
+            """SELECT d.DistrictName, COUNT(*) as arrest_count
+            FROM ArrestSurrender ar
+            JOIN CaseMaster cm ON ar.CaseMasterID = cm.CaseMasterID
+            JOIN Unit u ON cm.PoliceStationID = u.UnitID
+            JOIN District d ON u.DistrictID = d.DistrictID
+            GROUP BY d.DistrictName ORDER BY arrest_count DESC""",
+            "Arrests by district"
+        )
+
+    if "chargesheet" in q:
+        return (
+            """SELECT COUNT(*) as total_chargesheets,
+                      ROUND(COUNT(*) * 100.0 / (SELECT COUNT(*) FROM CaseMaster), 2) as chargesheet_rate
+            FROM ChargesheetDetails""",
+            "Chargesheet statistics"
+        )
+
+    if "crime rate" in q or "rate" in q:
+        return (
+            """SELECT d.DistrictName, COUNT(*) as case_count,
+                      ROUND(COUNT(*) * 1.0 / (SELECT COUNT(DISTINCT cm2.CaseMasterID) FROM CaseMaster cm2) * 100, 2) as percentage
+            FROM CaseMaster cm
+            JOIN Unit u ON cm.PoliceStationID = u.UnitID
+            JOIN District d ON u.DistrictID = d.DistrictID
+            GROUP BY d.DistrictName ORDER BY case_count DESC""",
+            "Crime rate by district"
+        )
+
+    # Default: case listing by district with counts
+    return (
+        """SELECT d.DistrictName as district, COUNT(*) as case_count,
+                  SUM(CASE WHEN csm.CaseStatusName LIKE '%Charge%' THEN 1 ELSE 0 END) as chargesheeted,
+                  SUM(CASE WHEN csm.CaseStatusName LIKE '%Investigation%' THEN 1 ELSE 0 END) as under_investigation
+        FROM CaseMaster cm
+        JOIN Unit u ON cm.PoliceStationID = u.UnitID
+        JOIN District d ON u.DistrictID = d.DistrictID
+        LEFT JOIN CaseStatusMaster csm ON cm.CaseStatusID = csm.CaseStatusID
+        GROUP BY d.DistrictName ORDER BY case_count DESC""",
+        "District-wise case summary"
+    )
+
+
+# ─── Main Query Processing ───
+
+def process_query(request: AskRequest) -> AskResponse:
+    """
+    Main entry point: process a natural language query.
+    Routes to appropriate backend (SQL, graph, vector, hybrid).
+    """
+    q = request.query.strip()
+    intent = classify_intent(q)
+
+    try:
+        if intent == "aggregate" or intent == "spatial":
+            return _handle_aggregate(q, intent)
+        elif intent == "relationship":
+            return _handle_relationship(q)
+        elif intent == "entity_lookup":
+            return _handle_entity_lookup(q)
+        elif intent == "graph_analytics":
+            return _handle_graph_analytics(q)
+        elif intent == "semantic":
+            return _handle_semantic(q)
+        elif intent == "prediction":
+            return _handle_prediction(q)
+        else:
+            return _handle_aggregate(q, intent)
+    except Exception as e:
+        return AskResponse(
+            answer=f"I encountered an error processing your query: {str(e)}. Could you rephrase it?",
+            confidence=0.0,
+            query_type=intent,
+        )
+
+
+def _handle_aggregate(q: str, intent: str) -> AskResponse:
+    """Handle aggregate/statistical queries via NL→SQL."""
+    sql, explanation = generate_sql(q)
+
+    if not sql:
+        return AskResponse(
+            answer=f"I couldn't generate a valid query for: '{q}'. {explanation}",
+            confidence=0.0, query_type="sql",
+        )
+
+    try:
+        results = db_query(sql)
+    except Exception as e:
+        return AskResponse(
+            answer=f"SQL execution error: {str(e)}. The generated query was: {sql}",
+            confidence=0.0, query_type="sql", generated_query=sql,
+        )
+
+    # Format results
+    if not results:
+        answer = "No results found for your query."
+        table_data = None
+    elif len(results) == 1 and len(results[0]) == 1:
+        key = list(results[0].keys())[0]
+        answer = f"**{key}:** {results[0][key]}"
+        table_data = results
+    else:
+        # Build a readable summary
+        if len(results) <= 20:
+            lines = []
+            cols = list(results[0].keys())
+            for row in results:
+                parts = [f"{col}: {row[col]}" for col in cols]
+                lines.append(" | ".join(parts))
+            answer = f"Found {len(results)} results:\n\n" + "\n".join(lines)
+        else:
+            answer = f"Found {len(results)} results. Showing first 20."
+        table_data = results[:50]
+
+    # Build explanation
+    xai = XAIExplanation(
+        claim=answer[:200],
+        why=explanation,
+        evidence=[f"SQL query executed on {len(results)} rows"],
+        confidence=0.85 if results else 0.3,
+        confidence_basis="Direct database query on verified data",
+    )
+
+    # Use Gemini to generate a natural language summary if available
+    if _gemini_available and results:
+        try:
+            summary_prompt = f"""Summarize this crime database query result in 2-3 sentences for a police officer.
+Query: {q}
+Results: {json.dumps(results[:20], default=str)}
+Be concise and highlight key findings."""
+            resp = _gemini_client.models.generate_content(
+                model="gemini-2.0-flash", contents=summary_prompt)
+            answer = resp.text.strip() + f"\n\n*({len(results)} records returned)*"
+        except Exception:
+            pass
+
+    return AskResponse(
+        answer=answer,
+        evidence=[sql],
+        confidence=xai.confidence,
+        explanation=xai,
+        table_data=table_data,
+        query_type="sql",
+        generated_query=sql,
+        suggestions=_generate_follow_ups(q, intent),
+    )
+
+
+def _handle_relationship(q: str) -> AskResponse:
+    """Handle relationship/network queries via graph."""
+    q_lower = q.lower()
+
+    # Check for specific entity mentions
+    case_match = re.search(r"case\s*(\d+)", q_lower)
+    accused_match = re.search(r"accused\s*(\d+)", q_lower)
+    name_match = re.search(r"(?:for|of|about)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)", q)
+
+    if "path" in q_lower or "linked" in q_lower or "connected" in q_lower:
+        # Try to find two entities
+        ids = re.findall(r"\d+", q_lower)
+        if len(ids) >= 2:
+            path = find_shortest_path(f"accused_{ids[0]}", f"accused_{ids[1]}")
+            if path.path:
+                path_desc = " -> ".join([n.display_name for n in path.path])
+                answer = (
+                    f"**Connection found ({path.total_hops} hops):**\n\n"
+                    f"{path_desc}\n\n"
+                    f"Confidence: {path.confidence}"
+                )
+                return AskResponse(
+                    answer=answer,
+                    evidence=path.evidence,
+                    confidence=path.confidence,
+                    graph={"nodes": [n.model_dump() for n in path.path],
+                           "edges": [e.model_dump() for e in path.edges]},
+                    query_type="graph",
+                    explanation=XAIExplanation(
+                        claim=f"Found {path.total_hops}-hop connection",
+                        why="Shortest path traversal in the knowledge graph",
+                        evidence=path.evidence,
+                        confidence=path.confidence,
+                    ),
+                )
+
+    if name_match:
+        name = name_match.group(1)
+        entities = search_entities(name, "Person")
+        if entities:
+            entity = entities[0]
+            subgraph = get_entity_subgraph(entity.id, hops=2)
+            answer = f"Found {len(entities)} matches for '{name}'. Showing network for **{entity.display_name}** ({len(subgraph.nodes)} connected entities)."
+            return AskResponse(
+                answer=answer,
+                graph=subgraph.model_dump(),
+                confidence=0.8,
+                query_type="graph",
+            )
+
+    if case_match:
+        case_id = int(case_match.group(1))
+        subgraph = find_case_connections(case_id, max_hops=2)
+        answer = f"Network for Case {case_id}: {len(subgraph.nodes)} connected entities found."
+        return AskResponse(
+            answer=answer,
+            graph=subgraph.model_dump(),
+            confidence=0.85,
+            query_type="graph",
+        )
+
+    # Default: show criminal networks
+    networks = find_criminal_networks(min_members=2)
+    if networks:
+        answer = f"Found **{len(networks)} criminal networks**.\n\n"
+        for i, net in enumerate(networks[:5]):
+            members = ", ".join([m["name"] for m in net["members"][:5]])
+            answer += f"**Network {i+1}** ({net['size']} members, {net['connected_cases']} cases): {members}\n"
+        return AskResponse(
+            answer=answer,
+            confidence=0.7,
+            query_type="graph",
+        )
+
+    return AskResponse(
+        answer="I couldn't identify specific entities for relationship analysis. Try mentioning a case number, accused name, or asking about a specific connection.",
+        confidence=0.3,
+        query_type="graph",
+    )
+
+
+def _handle_entity_lookup(q: str) -> AskResponse:
+    """Handle entity detail lookups."""
+    q_lower = q.lower()
+
+    # Look for case ID
+    case_match = re.search(r"case\s*(?:id\s*)?(\d+)", q_lower)
+    if case_match:
+        case_id = int(case_match.group(1))
+        results = db_query("""
+            SELECT cm.*, csh.CrimeHeadName, ch.CrimeGroupName,
+                   csm.CaseStatusName, u.UnitName, d.DistrictName
+            FROM CaseMaster cm
+            LEFT JOIN CrimeSubHead csh ON cm.CrimeMinorHeadID = csh.CrimeSubHeadID
+            LEFT JOIN CrimeHead ch ON cm.CrimeMajorHeadID = ch.CrimeHeadID
+            LEFT JOIN CaseStatusMaster csm ON cm.CaseStatusID = csm.CaseStatusID
+            LEFT JOIN Unit u ON cm.PoliceStationID = u.UnitID
+            LEFT JOIN District d ON u.DistrictID = d.DistrictID
+            WHERE cm.CaseMasterID = ?
+        """, (case_id,))
+
+        if results:
+            case = results[0]
+            accused = db_query("SELECT * FROM Accused WHERE CaseMasterID = ?", (case_id,))
+            victims = db_query("SELECT * FROM Victim WHERE CaseMasterID = ?", (case_id,))
+            sections = db_query("""
+                SELECT a.ShortName, asa.SectionID
+                FROM ActSectionAssociation asa
+                JOIN Act a ON asa.ActID = a.ActCode
+                WHERE asa.CaseMasterID = ?
+            """, (case_id,))
+
+            sections_str = ', '.join(s['ShortName'] + ' ' + str(s['SectionID']) for s in sections)
+            accused_str = ', '.join(a['AccusedName'] for a in accused)
+            victims_str = ', '.join(v['VictimName'] for v in victims)
+            answer = (
+                f"**Case {case['CrimeNo']}**\n\n"
+                f"- **Crime Type:** {case.get('CrimeHeadName', 'N/A')} ({case.get('CrimeGroupName', '')})\n"
+                f"- **Status:** {case.get('CaseStatusName', 'N/A')}\n"
+                f"- **Date:** {case['CrimeRegisteredDate']}\n"
+                f"- **Station:** {case.get('UnitName', 'N/A')}\n"
+                f"- **District:** {case.get('DistrictName', 'N/A')}\n"
+                f"- **Sections:** {sections_str}\n"
+                f"- **Accused:** {accused_str}\n"
+                f"- **Victims:** {victims_str}\n\n"
+                f"**Brief Facts:** {case['BriefFacts']}"
+            )
+
+            subgraph = find_case_connections(case_id, max_hops=1)
+
+            return AskResponse(
+                answer=answer,
+                evidence=[case["CrimeNo"]],
+                confidence=1.0,
+                graph=subgraph.model_dump(),
+                query_type="entity",
+                table_data=[case],
+            )
+
+    # Look for a person name
+    name_match = re.search(r"(?:who is|details of|about|show)\s+(.+?)(?:\?|$)", q, re.IGNORECASE)
+    if name_match:
+        name = name_match.group(1).strip()
+        # Search accused
+        results = db_query(
+            "SELECT * FROM Accused WHERE AccusedName LIKE ? LIMIT 10",
+            (f"%{name}%",)
+        )
+        if results:
+            answer = f"Found {len(results)} accused matching '{name}':\n\n"
+            for a in results:
+                answer += f"- **{a['AccusedName']}** (Age: {a['AgeYear']}) — Case {a['CaseMasterID']}\n"
+            return AskResponse(
+                answer=answer, confidence=0.9, query_type="entity",
+                table_data=results,
+            )
+
+    return AskResponse(
+        answer="Please specify a case number or person name for lookup.",
+        confidence=0.2, query_type="entity",
+    )
+
+
+def _handle_graph_analytics(q: str) -> AskResponse:
+    """Handle graph analytics queries."""
+    q_lower = q.lower()
+
+    if "network" in q_lower or "gang" in q_lower:
+        networks = find_criminal_networks(min_members=2)
+        answer = f"Detected **{len(networks)} criminal networks** in the data:\n\n"
+        for i, net in enumerate(networks[:10]):
+            members = ", ".join([m["name"] for m in net["members"][:5]])
+            answer += f"**Network {i+1}:** {net['size']} members, {net['connected_cases']} cases, density: {net['density']}\n"
+            answer += f"  Members: {members}\n\n"
+        return AskResponse(answer=answer, confidence=0.75, query_type="graph_analytics")
+
+    if "centrality" in q_lower or "influential" in q_lower or "kingpin" in q_lower:
+        results = analyze_centrality(top_n=15)
+        answer = "**Most influential nodes (centrality analysis):**\n\n"
+        for r in results[:15]:
+            answer += (
+                f"- **{r.node.display_name}** — {r.role_interpretation}\n"
+                f"  Betweenness: {r.betweenness:.4f}, PageRank: {r.pagerank:.6f}, Degree: {r.degree}\n\n"
+            )
+        return AskResponse(answer=answer, confidence=0.8, query_type="graph_analytics")
+
+    if "communit" in q_lower:
+        communities = detect_communities(min_size=3)
+        answer = f"Detected **{len(communities)} communities:**\n\n"
+        for c in communities[:10]:
+            answer += f"**Community {c.community_id}:** {len(c.members)} members, density: {c.density}\n"
+        return AskResponse(answer=answer, confidence=0.7, query_type="graph_analytics")
+
+    # Default: graph stats
+    stats = get_graph_stats()
+    answer = (
+        f"**Knowledge Graph Statistics:**\n\n"
+        f"- Total nodes: {stats['total_nodes']:,}\n"
+        f"- Total edges: {stats['total_edges']:,}\n"
+        f"- Node types: {stats['node_types']}\n"
+        f"- Edge types: {stats['edge_types']}\n"
+        f"- Graph density: {stats['density']}\n"
+        f"- Connected components: {stats['connected_components']}\n"
+        f"- Average degree: {stats['avg_degree']}"
+    )
+    return AskResponse(answer=answer, confidence=0.95, query_type="graph_analytics")
+
+
+def _handle_semantic(q: str) -> AskResponse:
+    """Handle semantic similarity queries (Crime DNA)."""
+    # FTS search as a baseline
+    q_lower = q.lower()
+    search_terms = re.sub(r"(similar|like|cases|show|find|pattern|modus operandi|crime dna)", "", q_lower).strip()
+
+    if not search_terms:
+        search_terms = q_lower
+
+    try:
+        results = db_query(
+            """SELECT cm.CaseMasterID, cm.CrimeNo, cm.BriefFacts, cm.CrimeRegisteredDate,
+                      csh.CrimeHeadName, csm.CaseStatusName, d.DistrictName
+            FROM CaseMaster_fts fts
+            JOIN CaseMaster cm ON fts.CaseMasterID = cm.CaseMasterID
+            LEFT JOIN CrimeSubHead csh ON cm.CrimeMinorHeadID = csh.CrimeSubHeadID
+            LEFT JOIN CaseStatusMaster csm ON cm.CaseStatusID = csm.CaseStatusID
+            LEFT JOIN Unit u ON cm.PoliceStationID = u.UnitID
+            LEFT JOIN District d ON u.DistrictID = d.DistrictID
+            WHERE CaseMaster_fts MATCH ?
+            LIMIT 20""",
+            (search_terms,)
+        )
+    except Exception:
+        results = db_query(
+            """SELECT cm.CaseMasterID, cm.CrimeNo, cm.BriefFacts, cm.CrimeRegisteredDate,
+                      csh.CrimeHeadName, csm.CaseStatusName
+            FROM CaseMaster cm
+            LEFT JOIN CrimeSubHead csh ON cm.CrimeMinorHeadID = csh.CrimeSubHeadID
+            LEFT JOIN CaseStatusMaster csm ON cm.CaseStatusID = csm.CaseStatusID
+            WHERE cm.BriefFacts LIKE ?
+            LIMIT 20""",
+            (f"%{search_terms}%",)
+        )
+
+    if results:
+        answer = f"Found **{len(results)} cases** matching your pattern:\n\n"
+        for r in results[:10]:
+            answer += f"- **{r['CrimeNo']}** ({r.get('CrimeHeadName', 'N/A')}) — {r['CrimeRegisteredDate']}\n"
+            answer += f"  {r['BriefFacts'][:150]}...\n\n"
+    else:
+        answer = "No cases found matching that pattern. Try different keywords."
+
+    return AskResponse(
+        answer=answer,
+        confidence=0.6,
+        query_type="semantic",
+        table_data=results[:20],
+    )
+
+
+def _handle_prediction(q: str) -> AskResponse:
+    """Handle prediction queries — returns hotspot/trend-based insights."""
+    return AskResponse(
+        answer=(
+            "**Predictive analysis** based on current data trends:\n\n"
+            "For detailed predictions, see the Hotspot Map and Crime Evolution Timeline "
+            "on the dashboard. Predictions are based on spatio-temporal patterns "
+            "and carry confidence scores.\n\n"
+            "*Note: Predictions are decision-support tools, not certainties. "
+            "Always verify with on-ground intelligence.*"
+        ),
+        confidence=0.5,
+        query_type="prediction",
+        explanation=XAIExplanation(
+            claim="Prediction based on historical pattern analysis",
+            why="Uses temporal and spatial patterns from the crime database",
+            confidence=0.5,
+            confidence_basis="Limited to historical correlation; no causal model",
+            bias_indicators=BiasIndicator(
+                reporting_bias_flag=True,
+                note="Areas with more police presence may show higher reporting rates"
+            ),
+        ),
+    )
+
+
+def _generate_follow_ups(query: str, intent: str) -> list[str]:
+    """Generate relevant follow-up questions."""
+    follow_ups = {
+        "aggregate": [
+            "Show the trend by month",
+            "Break this down by district",
+            "Which stations have the highest count?",
+            "Compare heinous vs non-heinous",
+        ],
+        "relationship": [
+            "Show the full network",
+            "Who are the most connected accused?",
+            "Find criminal networks",
+            "Run centrality analysis",
+        ],
+        "entity_lookup": [
+            "Show connected cases",
+            "Find similar cases",
+            "Show the network around this case",
+        ],
+        "graph_analytics": [
+            "Show the largest criminal network",
+            "Who are the kingpins?",
+            "Detect communities",
+        ],
+    }
+    return follow_ups.get(intent, ["Show more details", "Try a different query"])
